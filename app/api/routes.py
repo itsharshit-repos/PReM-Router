@@ -1,6 +1,5 @@
 """
-FastAPI read-only profiling routes for PReM-Router Phase 1.
-No LLM inference, routing, queuing, or model switching occurs here.
+FastAPI routes for PReM-Router (Phase 1 Read-Only Profiling + Phase 2 Active Predictive Routing).
 """
 
 from datetime import datetime, timezone
@@ -12,6 +11,7 @@ from app.profiling.gpu_monitor import gpu_monitor
 from app.profiling.model_profiler import model_profiler
 from app.profiling.system_monitor import system_monitor
 from app.profiling.tokenizer_profiler import tokenizer_profiler
+from app.routing.admission_controller import admission_controller
 from app.schemas.request import (
     GPUTelemetry,
     HealthResponse,
@@ -20,13 +20,18 @@ from app.schemas.request import (
     ProfileRequestResponse,
     SystemResources,
 )
+from app.schemas.routing import (
+    RouteRequestPayload,
+    RouteRequestResponse,
+    RouterStateSnapshot,
+)
 
 router = APIRouter()
 
 
 @router.get("/health", response_model=HealthResponse, tags=["system"])
 def get_health() -> HealthResponse:
-    """Returns service liveness and connectivity status for NVML and Ollama."""
+    """Service liveness and NVML/Ollama connectivity check."""
     gpu_state = gpu_monitor.get_telemetry()
     ollama_up = model_profiler.check_ollama_reachable()
     return HealthResponse(
@@ -41,29 +46,25 @@ def get_health() -> HealthResponse:
 
 @router.get("/system/gpu", response_model=GPUTelemetry, tags=["telemetry"])
 def get_system_gpu() -> GPUTelemetry:
-    """Returns real-time NVIDIA GPU VRAM, utilization, and thermal metrics via NVML."""
+    """Live NVIDIA RTX 3050 VRAM, utilization, thermal, and power telemetry via NVML."""
     return gpu_monitor.get_telemetry()
 
 
 @router.get("/system/resources", response_model=SystemResources, tags=["telemetry"])
 def get_system_resources() -> SystemResources:
-    """Returns host CPU, RAM, swap, and Ollama process metrics via psutil."""
+    """Host CPU, RAM, swap, and running Ollama process memory metrics via psutil."""
     return system_monitor.get_system_resources()
 
 
 @router.get("/models", response_model=ModelsListResponse, tags=["models"])
 def get_models() -> ModelsListResponse:
-    """Queries the local Ollama server for available models, VRAM residency, and architecture metadata."""
+    """Lists local Ollama models with active VRAM residency and GGUF architectural metadata."""
     return model_profiler.list_models()
 
 
 @router.post("/profile/request", response_model=ProfileRequestResponse, tags=["profiling"])
 def profile_request(payload: ProfileRequestPayload) -> ProfileRequestResponse:
-    """
-    Profiles a candidate LLM request without executing inference.
-    Computes exact prompt token counts (where available), extracts model architecture metadata,
-    predicts KV-cache footprint across prompt and generation phases, and snapshots current GPU VRAM.
-    """
+    """Phase 1 read-only profiler: estimates KV-cache bytes without reserving VRAM or running inference."""
     logger.info(
         "Profiling request: model='%s', prompt=%s, max_new_tokens=%d, kv_dtype=%s, batch_size=%d",
         payload.model_name,
@@ -75,7 +76,6 @@ def profile_request(payload: ProfileRequestPayload) -> ProfileRequestResponse:
 
     warnings: List[str] = []
 
-    # 1. Exact Tokenization
     tok_result = tokenizer_profiler.count_prompt_tokens(
         model_name=payload.model_name,
         prompt=payload.prompt,
@@ -84,16 +84,13 @@ def profile_request(payload: ProfileRequestPayload) -> ProfileRequestResponse:
     if tok_result.error:
         warnings.append(tok_result.error)
 
-    # 2. Model Architectural Metadata
     arch_meta = model_profiler.get_model_metadata(payload.model_name)
     warnings.extend(arch_meta.warnings)
 
-    # 3. Real-time GPU Telemetry
     gpu_state = gpu_monitor.get_telemetry()
     if not gpu_state.available and gpu_state.error:
         warnings.append(f"GPU telemetry unavailable: {gpu_state.error}")
 
-    # 4. Deterministic KV-Cache Estimation
     kv_estimate, kv_warnings = evaluate_request_kv_cache(
         arch=arch_meta,
         prompt_tokens=tok_result.prompt_tokens,
@@ -104,9 +101,6 @@ def profile_request(payload: ProfileRequestPayload) -> ProfileRequestResponse:
     )
     warnings.extend(kv_warnings)
 
-    # Deduplicate warnings while preserving order
-    deduped_warnings = list(dict.fromkeys(warnings))
-
     return ProfileRequestResponse(
         model_name=payload.model_name,
         prompt_char_length=len(payload.prompt),
@@ -114,6 +108,21 @@ def profile_request(payload: ProfileRequestPayload) -> ProfileRequestResponse:
         model_metadata=arch_meta,
         kv_cache_estimate=kv_estimate,
         gpu_telemetry=gpu_state,
-        warnings=deduped_warnings,
+        warnings=list(dict.fromkeys(warnings)),
         timestamp_utc=datetime.now(timezone.utc),
     )
+
+
+@router.get("/router/state", response_model=RouterStateSnapshot, tags=["routing"])
+async def get_router_state() -> RouterStateSnapshot:
+    """Phase 2 live view of active Virtual VRAM Ledger leases and waiting scheduler tickets."""
+    return await admission_controller.get_router_state()
+
+
+@router.post("/route/request", response_model=RouteRequestResponse, tags=["routing"])
+async def route_request(payload: RouteRequestPayload) -> RouteRequestResponse:
+    """
+    Phase 2 active admission & routing endpoint: scores candidates, reserves virtual VRAM
+    (or queues via AGING_SJF_KV), and executes generation on Ollama (unless dry_run=True).
+    """
+    return await admission_controller.route_and_execute(payload)
