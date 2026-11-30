@@ -1,10 +1,16 @@
 """
-Exact tokenizer profiling module using Hugging Face `transformers.AutoTokenizer`.
-Strictly prohibits silent character-count or word-count heuristic approximations.
+Exact tokenizer profiling module backed by Hugging Face `AutoTokenizer`.
+Tries the configured primary repository first, then falls back to un-gated exact mirrors
+if a gated repository returns HTTP 401/403. Strictly prohibits character-count heuristics.
 """
 
-from typing import Any, Dict, Optional
-from app.core.config import fingerprint_prompt, logger, settings
+from typing import Any, Dict, List, Optional
+from app.core.config import (
+    UNGATED_TOKENIZER_FALLBACKS,
+    fingerprint_prompt,
+    logger,
+    settings,
+)
 from app.schemas.request import TokenizerResult, TokenizerStatus
 
 try:
@@ -16,34 +22,42 @@ except ImportError:
 
 
 class TokenizerProfiler:
-    """
-    Resolves and caches Hugging Face tokenizers corresponding to Ollama model names.
-    Returns explicit UNAVAILABLE or ERROR statuses if an exact tokenizer cannot be loaded.
-    """
+    """Loads and caches exact tokenizers in memory so repeated requests pay zero disk/network cost."""
 
     def __init__(self) -> None:
         self._cache: Dict[str, Any] = {}
 
     @staticmethod
-    def resolve_tokenizer_id(model_name: str, override: Optional[str] = None) -> Optional[str]:
-        """Maps an Ollama model tag (e.g., 'llama3.2:1b') to a Hugging Face repo ID or local path."""
+    def resolve_candidate_tokenizer_ids(
+        model_name: str, override: Optional[str] = None
+    ) -> List[str]:
+        """Builds an ordered list of exact tokenizer repos: explicit override -> primary -> mirrors."""
+        candidates: List[str] = []
         if override and override.strip():
-            return override.strip()
+            candidates.append(override.strip())
 
         normalized = model_name.strip()
         if normalized in settings.tokenizer_map:
-            return settings.tokenizer_map[normalized]
+            primary = settings.tokenizer_map[normalized]
+            if primary not in candidates:
+                candidates.append(primary)
 
         lower_name = normalized.lower()
         for key, repo_id in settings.tokenizer_map.items():
-            if lower_name.startswith(key.lower()):
-                return repo_id
+            if lower_name.startswith(key.lower()) and repo_id not in candidates:
+                candidates.append(repo_id)
 
-        # If the user passed a direct Hugging Face style 'org/repo' identifier
-        if "/" in normalized and ":" not in normalized:
-            return normalized
+        # Append un-gated exact mirrors in case the user runs a shell without PREM_HF_TOKEN
+        for family_prefix, mirrors in UNGATED_TOKENIZER_FALLBACKS.items():
+            if lower_name.startswith(family_prefix):
+                for mirror in mirrors:
+                    if mirror not in candidates:
+                        candidates.append(mirror)
 
-        return None
+        if "/" in normalized and ":" not in normalized and normalized not in candidates:
+            candidates.append(normalized)
+
+        return candidates
 
     def count_prompt_tokens(
         self,
@@ -51,10 +65,7 @@ class TokenizerProfiler:
         prompt: str,
         tokenizer_override: Optional[str] = None,
     ) -> TokenizerResult:
-        """
-        Tokenizes `prompt` using the exact model tokenizer.
-        Never falls back to character-length heuristics.
-        """
+        """Returns the exact token count or an explicit UNAVAILABLE/ERROR status."""
         if not prompt:
             return TokenizerResult(
                 status=TokenizerStatus.ERROR,
@@ -71,62 +82,66 @@ class TokenizerProfiler:
                 error="Hugging Face 'transformers' library is not installed; exact tokenization unavailable.",
             )
 
-        tokenizer_id = self.resolve_tokenizer_id(model_name, tokenizer_override)
-        if not tokenizer_id:
+        candidate_ids = self.resolve_candidate_tokenizer_ids(model_name, tokenizer_override)
+        if not candidate_ids:
             return TokenizerResult(
                 status=TokenizerStatus.UNAVAILABLE,
                 tokenizer_identifier=None,
                 prompt_tokens=None,
                 error=(
-                    f"No exact tokenizer mapping configured for model '{model_name}'. "
-                    "Configure PREM_TOKENIZER_MAP or supply 'tokenizer_override'. "
+                    f"No exact tokenizer mapping configured for '{model_name}'. "
                     "Character-count approximations are disabled by policy."
                 ),
             )
 
-        try:
-            if tokenizer_id not in self._cache:
+        errors: List[str] = []
+        for tokenizer_id in candidate_ids:
+            try:
+                if tokenizer_id not in self._cache:
+                    logger.info(
+                        "Loading exact Hugging Face tokenizer '%s' (local_files_only=%s)",
+                        tokenizer_id,
+                        settings.tokenizer_local_files_only,
+                    )
+                    self._cache[tokenizer_id] = AutoTokenizer.from_pretrained(
+                        tokenizer_id,
+                        token=settings.hf_token,
+                        local_files_only=settings.tokenizer_local_files_only,
+                        trust_remote_code=False,
+                    )
+
+                tokenizer = self._cache[tokenizer_id]
+                encoded = tokenizer.encode(prompt, add_special_tokens=True)
+                token_count = len(encoded)
+
                 logger.info(
-                    "Loading Hugging Face tokenizer '%s' (local_files_only=%s)",
+                    "Tokenized prompt %s with '%s' -> %d tokens",
+                    fingerprint_prompt(prompt),
                     tokenizer_id,
-                    settings.tokenizer_local_files_only,
+                    token_count,
                 )
-                self._cache[tokenizer_id] = AutoTokenizer.from_pretrained(
+                return TokenizerResult(
+                    status=TokenizerStatus.EXACT_HF,
+                    tokenizer_identifier=tokenizer_id,
+                    prompt_tokens=token_count,
+                    error=None,
+                )
+            except Exception as exc:
+                first_line = str(exc).splitlines()[0] if str(exc) else repr(exc)
+                errors.append(f"[{tokenizer_id}: {first_line}]")
+                logger.warning(
+                    "Tokenizer candidate '%s' failed for '%s': %s",
                     tokenizer_id,
-                    token=settings.hf_token,
-                    local_files_only=settings.tokenizer_local_files_only,
-                    trust_remote_code=False,
+                    model_name,
+                    first_line,
                 )
 
-            tokenizer = self._cache[tokenizer_id]
-            encoded = tokenizer.encode(prompt, add_special_tokens=True)
-            token_count = len(encoded)
-
-            logger.info(
-                "Tokenized prompt %s with '%s' -> %d tokens",
-                fingerprint_prompt(prompt),
-                tokenizer_id,
-                token_count,
-            )
-
-            return TokenizerResult(
-                status=TokenizerStatus.EXACT_HF,
-                tokenizer_identifier=tokenizer_id,
-                prompt_tokens=token_count,
-                error=None,
-            )
-
-        except Exception as exc:
-            err_msg = (
-                f"Failed to load or execute exact tokenizer '{tokenizer_id}' for model '{model_name}': {str(exc)}"
-            )
-            logger.warning(err_msg)
-            return TokenizerResult(
-                status=TokenizerStatus.UNAVAILABLE,
-                tokenizer_identifier=tokenizer_id,
-                prompt_tokens=None,
-                error=err_msg,
-            )
+        return TokenizerResult(
+            status=TokenizerStatus.UNAVAILABLE,
+            tokenizer_identifier=candidate_ids[0],
+            prompt_tokens=None,
+            error=f"All exact tokenizer candidates failed for '{model_name}': " + "; ".join(errors),
+        )
 
 
 tokenizer_profiler = TokenizerProfiler()
