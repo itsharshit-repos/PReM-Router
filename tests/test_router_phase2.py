@@ -5,7 +5,7 @@ Fallback Routing, OOM Ceiling Protection, and Deterministic AGING_SJF_KV Schedul
 
 import asyncio
 from datetime import datetime, timezone
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from fastapi.testclient import TestClient
 from app.main import app
@@ -209,10 +209,22 @@ async def test_aging_sjf_kv_scheduler_orders_small_job_ahead_of_large_job() -> N
     )
 
     execution_order: list[str] = []
+    req_a_acquired = asyncio.Event()
+    release_req_a = asyncio.Event()
     orig_execute = controller.executor.execute_generate
 
-    async def tracked_execute(*, model_name: str, prompt: str, max_new_tokens: int, dry_run: bool = False, simulated_hold_seconds: float = 0.0):
+    async def tracked_execute(
+        *,
+        model_name: str,
+        prompt: str,
+        max_new_tokens: int,
+        dry_run: bool = False,
+        simulated_hold_seconds: float = 0.0,
+    ):
         execution_order.append(prompt)
+        if prompt == "REQ_A_HOLDER":
+            req_a_acquired.set()
+            await release_req_a.wait()
         return await orig_execute(
             model_name=model_name,
             prompt=prompt,
@@ -224,6 +236,7 @@ async def test_aging_sjf_kv_scheduler_orders_small_job_ahead_of_large_job() -> N
     mock_tok = TokenizerResult(
         status=TokenizerStatus.EXACT_HF, tokenizer_identifier="mock/tok", prompt_tokens=32
     )
+    mock_sys = MagicMock(ram_usage_pct=50.0)
 
     with patch(
         "app.routing.model_selector.tokenizer_profiler.count_prompt_tokens", return_value=mock_tok
@@ -232,6 +245,9 @@ async def test_aging_sjf_kv_scheduler_orders_small_job_ahead_of_large_job() -> N
     ), patch(
         "app.routing.admission_controller.gpu_monitor.get_telemetry",
         return_value=_mock_gpu(free_mib=5273.3),
+    ), patch(
+        "app.routing.admission_controller.system_monitor.get_system_resources",
+        return_value=mock_sys,
     ), patch.object(
         controller,
         "_discover_ollama_residency",
@@ -245,7 +261,7 @@ async def test_aging_sjf_kv_scheduler_orders_small_job_ahead_of_large_job() -> N
             prompt="REQ_A_HOLDER",
             max_new_tokens=128,
             dry_run=True,
-            simulated_hold_seconds=0.18,
+            simulated_hold_seconds=0.0,
         )
         req_b_large = RouteRequestPayload(
             preferred_model="qwen2.5:3b",
@@ -255,7 +271,7 @@ async def test_aging_sjf_kv_scheduler_orders_small_job_ahead_of_large_job() -> N
             prompt="REQ_B_LARGE",
             max_new_tokens=4096,
             dry_run=True,
-            simulated_hold_seconds=0.02,
+            simulated_hold_seconds=0.01,
         )
         req_c_small = RouteRequestPayload(
             preferred_model="llama3.2:1b",
@@ -265,14 +281,25 @@ async def test_aging_sjf_kv_scheduler_orders_small_job_ahead_of_large_job() -> N
             prompt="REQ_C_SMALL_FAST",
             max_new_tokens=64,
             dry_run=True,
-            simulated_hold_seconds=0.02,
+            simulated_hold_seconds=0.01,
         )
 
+        # 1. Start REQ_A and wait until it deterministically holds the single GPU slot
         t_a = asyncio.create_task(controller.route_and_execute(req_a))
-        await asyncio.sleep(0.03)
+        await asyncio.wait_for(req_a_acquired.wait(), timeout=2.0)
+
+        # 2. Enqueue REQ_B (large) first and wait until it is parked in the scheduler
         t_b = asyncio.create_task(controller.route_and_execute(req_b_large))
-        await asyncio.sleep(0.02)
+        while len(scheduler._tickets) < 1:
+            await asyncio.sleep(0.005)
+
+        # 3. Enqueue REQ_C (small, high priority) second and wait until both are queued
         t_c = asyncio.create_task(controller.route_and_execute(req_c_small))
+        while len(scheduler._tickets) < 2:
+            await asyncio.sleep(0.005)
+
+        # 4. Release REQ_A so AGING_SJF_KV must choose between REQ_B and REQ_C
+        release_req_a.set()
 
         res_a, res_b, res_c = await asyncio.gather(t_a, t_b, t_c)
 
